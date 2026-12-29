@@ -5,7 +5,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
 RUN curl -fL "$SOURCE_URL" -o /tmp/source.zip && unzip -q /tmp/source.zip -d /tmp/source && cp -a /tmp/source/. /app/
 WORKDIR /app/apps/web
-RUN npm ci && npm run build
+RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi && npm run build
 
 FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 NODE_ENV=production PORT=7860 HOSTNAME=0.0.0.0 API_HOST=0.0.0.0 API_PORT=8000 UVICORN_WORKERS=1
