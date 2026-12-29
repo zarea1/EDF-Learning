@@ -1,0 +1,17 @@
+/* Horizontal-overflow guard. The Dockerfile appends these same rules to the
+   frontend/src/app/globals.css fetched from SOURCE_URL before building. */
+html {
+  overflow-x: clip;
+}
+
+body {
+  overflow-x: clip;
+  max-width: 100%;
+  margin-inline: auto;
+}
+
+img,
+video,
+table {
+  max-width: 100%;
+}
