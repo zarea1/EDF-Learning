@@ -14,7 +14,7 @@ RUN npm ci --no-audit --no-fund
 COPY --from=source /src/app/frontend/ ./
 COPY --from=source /src/app/messages/ ./messages/
 RUN node scripts/copy-vad-models.js \
-    && NODE_OPTIONS=--max-old-space-size=768 NEXT_TELEMETRY_DISABLED=1 npm run build
+    && BACKEND_URL=http://127.0.0.1:8000 NODE_OPTIONS=--max-old-space-size=768 NEXT_TELEMETRY_DISABLED=1 npm run build
 
 FROM python:3.14-slim
 ENV PYTHONUNBUFFERED=1 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
