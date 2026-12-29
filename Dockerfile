@@ -1,14 +1,63 @@
-# syntax=docker/dockerfile:1
-FROM node:20-bookworm-slim
+# EDF Learning (FreeLingo) - single container: Next.js + FastAPI + PostgreSQL + Redis
+FROM alpine:3.20 AS source
 ARG SOURCE_URL=https://muse.ai/files/1488226891035824/3267036510158636/z42z5i4cjaf3ov4iyl3on5cx/EDF-Learning-FreeLingo.zip
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=768 PORT=7860 HOSTNAME=0.0.0.0 API_HOST=0.0.0.0 API_PORT=8000 UVICORN_WORKERS=1 PATH=/opt/venv/bin:$PATH
-WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
-RUN curl -fL "$SOURCE_URL" -o /tmp/source.zip && unzip -q /tmp/source.zip -d /tmp/source && SRC="$(dirname "$(find /tmp/source -maxdepth 4 -name start.sh | head -n 1)")" && echo "Source root: $SRC" && ls -la "$SRC" && cp -a "$SRC"/. /app/ && rm -rf /tmp/source /tmp/source.zip && ls -la /app /app/apps/web
-WORKDIR /app/apps/web
-RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi && npm run build && mkdir -p /app/apps/web-standalone/.next && cp -a /app/apps/web/.next/standalone/. /app/apps/web-standalone/ && cp -a /app/apps/web/public /app/apps/web-standalone/public && cp -a /app/apps/web/.next/static /app/apps/web-standalone/.next/static && rm -rf /app/apps/web/node_modules /app/apps/web/.next/cache /root/.npm
-WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends postgresql redis-server supervisor tini python3 python3-venv && rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/venv && /opt/venv/bin/pip install --upgrade pip && /opt/venv/bin/pip install -r apps/api/requirements.txt && chmod +x /app/start.sh && mkdir -p /data/postgres /data/redis /var/log/supervisor /var/run/postgresql && chown -R postgres:postgres /data/postgres /var/run/postgresql && chown -R redis:redis /data/redis
+RUN apk add --no-cache curl unzip \
+    && curl -L -o /tmp/src.zip "$SOURCE_URL" \
+    && unzip -q /tmp/src.zip -d /src \
+    && mv /src/freelingo-src /src/app
+
+FROM node:22-bookworm-slim AS frontend
+WORKDIR /build
+COPY --from=source /src/app/frontend/package.json /src/app/frontend/package-lock.json ./
+COPY --from=source /src/app/frontend/scripts/ ./scripts/
+RUN npm ci --no-audit --no-fund
+COPY --from=source /src/app/frontend/ ./
+COPY --from=source /src/app/messages/ ./messages/
+RUN node scripts/copy-vad-models.js \
+    && NODE_OPTIONS=--max-old-space-size=768 NEXT_TELEMETRY_DISABLED=1 npm run build
+
+FROM python:3.14-slim
+ENV PYTHONUNBUFFERED=1 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
+    HOME=/tmp PORT=7860 HOSTNAME=0.0.0.0 \
+    BACKEND_URL=http://127.0.0.1:8000 \
+    DATABASE_URL=postgresql+asyncpg://edf:edf@127.0.0.1:5432/edf \
+    REDIS_URL=redis://127.0.0.1:6379/0 \
+    COOKIE_SECURE=true EMAIL_ENABLED=false STRIPE_ENABLED=false \
+    ALLOW_REGISTRATION=true FIRST_USER_IS_ADMIN=true \
+    AUDIO_STORAGE_PATH=/tmp/audio UVICORN_WORKERS=1
+COPY --from=frontend /build/package.json /tmp/frontend-package.json
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    postgresql redis-server gcc libpq-dev curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+WORKDIR /app/backend
+COPY --from=source /src/app/backend/requirements.txt /src/app/backend/constraints.txt ./
+RUN python -m pip install --no-cache-dir -r requirements.txt
+COPY --from=source /src/app/backend/ ./
+COPY --from=frontend /build/public /app/frontend/public
+COPY --from=frontend /build/.next/standalone /app/frontend/
+COPY --from=frontend /build/.next/static /app/frontend/.next/static
+RUN cat > /app/start.sh <<'EOS'
+#!/bin/sh
+set -e
+export SECRET_KEY="${SECRET_KEY:-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+export APP_BASE_URL="${APP_BASE_URL:-https://${SPACE_HOST:-localhost}}"
+export CORS_ORIGINS="${CORS_ORIGINS:-[\"https://${SPACE_HOST:-localhost}\"]}"
+PGDATA=/tmp/pgdata; PGBIN=$(ls -d /usr/lib/postgresql/*/bin | head -1)
+if [ ! -s "$PGDATA/PG_VERSION" ]; then
+  "$PGBIN/initdb" -D "$PGDATA" -U postgres --auth=trust >/dev/null
+  "$PGBIN/pg_ctl" -D "$PGDATA" -o "-p 5432 -k /tmp" -l /tmp/pg.log start
+  "$PGBIN/psql" -h /tmp -U postgres -c "CREATE USER edf PASSWORD 'edf';" -c "CREATE DATABASE edf OWNER edf;"
+else
+  "$PGBIN/pg_ctl" -D "$PGDATA" -o "-p 5432 -k /tmp" -l /tmp/pg.log start
+fi
+redis-server --port 6379 --daemonize yes --save '' --appendonly no --dir /tmp
+mkdir -p /tmp/audio /app/backend/avatars /app/backend/tts_previews
+cd /tmp && PYTHONPATH=/app/backend alembic -c /app/backend/alembic.ini upgrade head
+cd /app/backend && uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers "${UVICORN_WORKERS:-1}" &
+exec node /app/frontend/server.js
+EOS
+RUN chmod +x /app/start.sh && mkdir -p /tmp/audio && chown -R 1000:1000 /app /tmp/audio
+USER 1000
 EXPOSE 7860
-ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["/bin/bash", "/app/start.sh"]
+CMD ["/app/start.sh"]
