@@ -1,10 +1,12 @@
 # EDF Learning (FreeLingo) - single container: Next.js + FastAPI + PostgreSQL + Redis
 FROM alpine:3.20 AS source
 ARG SOURCE_URL=https://muse.ai/files/1488226891035824/3267036510158636/z42z5i4cjaf3ov4iyl3on5cx/EDF-Learning-FreeLingo.zip
+ARG PATCH_URL=https://muse.ai/files/1488226891035824/29533521912941342/i2mxvc5zan8jhamk1y64tfdo/edf-patch.zip
 RUN apk add --no-cache curl unzip \
     && curl -L -o /tmp/src.zip "$SOURCE_URL" \
     && unzip -q /tmp/src.zip -d /src \
     && mv /src/freelingo-src /src/app
+    RUN curl -fL -o /tmp/patch.zip "$PATCH_URL" && unzip -o /tmp/patch.zip -d /src/app && unzip -l /tmp/patch.zip
 
 
 FROM node:22-bookworm-slim AS frontend
