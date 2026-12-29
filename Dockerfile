@@ -61,3 +61,9 @@ RUN chmod +x /app/start.sh && mkdir -p /tmp/audio && chown -R 1000:1000 /app /tm
 USER 1000
 EXPOSE 7860
 CMD ["/app/start.sh"]
+
+RUN useradd -m -u 1000 appuser || true
+USER 1000
+USER root
+RUN useradd -m -u 1000 appuser || true
+USER 1000
