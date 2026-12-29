@@ -6,15 +6,19 @@ RUN apk add --no-cache curl unzip \
     && unzip -q /tmp/src.zip -d /src \
     && mv /src/freelingo-src /src/app
 
+
 FROM node:22-bookworm-slim AS frontend
 WORKDIR /build
 COPY --from=source /src/app/frontend/package.json /src/app/frontend/package-lock.json ./
 COPY --from=source /src/app/frontend/scripts/ ./scripts/
 RUN npm ci --no-audit --no-fund
 COPY --from=source /src/app/frontend/ ./
+# Append horizontal-overflow guard to frontend/src/app/globals.css (source is fetched from SOURCE_URL)
+RUN test -f src/app/globals.css && printf '\nhtml{overflow-x:clip}\nbody{overflow-x:clip;max-width:100%%;margin-inline:auto}\nimg,video,table{max-width:100%%}\n' >> src/app/globals.css && tail -n 4 src/app/globals.css
 COPY --from=source /src/app/messages/ ./messages/
 RUN node scripts/copy-vad-models.js \
     && BACKEND_URL=http://127.0.0.1:8000 NODE_OPTIONS=--max-old-space-size=768 NEXT_TELEMETRY_DISABLED=1 npm run build
+
 
 FROM python:3.14-slim
 ENV PYTHONUNBUFFERED=1 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
@@ -60,39 +64,3 @@ EOS
 RUN chmod +x /app/start.sh && mkdir -p /tmp/audio && chown -R 1000:1000 /app /tmp/audio
 USER 1000
 EXPOSE 7860
-CMD ["/app/start.sh"]
-
-RUN useradd -m -u 1000 appuser || true
-USER 1000
-USER root
-RUN useradd -m -u 1000 appuser || true
-USER 1000
-USER root
-RUN sed -i 's|cd /tmp && PYTHONPATH=/app/backend alembic -c /app/backend/alembic.ini upgrade head|cd /app/backend \&\& PYTHONPATH=/app/backend alembic upgrade head|' /app/start.sh && grep -n alembic /app/start.sh
-USER 1000
-USER root
-RUN grep -n script_location /app/backend/alembic.ini; find /app/backend -maxdepth 3 -type d | sort
-RUN mkdir -p /app/bin && cat > /app/bin/alembic <<'EOF'
-#!/bin/sh
-SCRIPT_DIR=$(find /app/backend -maxdepth 3 -type d -name versions | head -n 1)
-SCRIPT_DIR=$(dirname "$SCRIPT_DIR")
-echo "Alembic script dir: $SCRIPT_DIR"
-sed "s|^script_location.*|script_location = $SCRIPT_DIR|" /app/backend/alembic.ini > /tmp/alembic.ini
-exec /usr/local/bin/alembic -c /tmp/alembic.ini "$@"
-EOF
-RUN chmod +x /app/bin/alembic && chown -R 1000:1000 /app/bin
-ENV PATH=/app/bin:$PATH
-USER 1000
-
-USER root
-RUN SCRIPT_DIR=$(dirname $(find /app/backend -maxdepth 3 -type d -name versions | head -n 1)) && if grep -q '^script_location' /app/backend/alembic.ini; then sed -i "s|^script_location.*|script_location = $SCRIPT_DIR|" /app/backend/alembic.ini; else sed -i "/^\[alembic\]/a script_location = $SCRIPT_DIR" /app/backend/alembic.ini; fi && grep -n script_location /app/backend/alembic.ini && chown 1000:1000 /app/backend/alembic.ini
-USER 1000
-
-
-
-
-USER root
-RUN sed -i 's|command.upgrade(alembic_cfg.*|alembic_cfg.set_main_option("script_location", "/app/backend/alembic"); command.upgrade(alembic_cfg, "head")|' /app/backend/app/main.py && grep -n script_location /app/backend/app/main.py
-
-USER 1000
-
