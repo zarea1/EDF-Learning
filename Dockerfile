@@ -73,3 +73,10 @@ CMD ["/app/start.sh"]
 
 
 
+
+USER root
+RUN d=$(dirname "$(find /app/backend -name env.py -path '*alembic*' | head -n 1)"); echo "alembic dir: $d"; test -d "$d" && ln -sfn "$d" /app/alembic && ls -la /app/alembic
+USER 1000
+
+
+
