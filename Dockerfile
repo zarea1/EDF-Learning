@@ -83,3 +83,10 @@ EOF
 RUN chmod +x /app/bin/alembic && chown -R 1000:1000 /app/bin
 ENV PATH=/app/bin:$PATH
 USER 1000
+
+USER root
+RUN SCRIPT_DIR=$(dirname $(find /app/backend -maxdepth 3 -type d -name versions | head -n 1)) && if grep -q '^script_location' /app/backend/alembic.ini; then sed -i "s|^script_location.*|script_location = $SCRIPT_DIR|" /app/backend/alembic.ini; else sed -i "/^\[alembic\]/a script_location = $SCRIPT_DIR" /app/backend/alembic.ini; fi && grep -n script_location /app/backend/alembic.ini && chown 1000:1000 /app/backend/alembic.ini
+USER 1000
+
+
+
