@@ -92,4 +92,4 @@ USER 1000
 
 
 USER root
-RUN sed -i 's|command.upgrade(alembic_cfg.*|alembic_cfg.set_main_option("script_location", "/app/backend/alembic"); command.upgrade(alembic_cfg, "head")|' /app/backend/app/main.py && grep -n script_lo
+RUN sed -i 's|command.upgrade(alembic_cfg.*|alembic_cfg.set_main_option("script_location", "/app/backend/alembic"); command.upgrade(alembic_cfg, "head")|' /app/backend/app/main.py && grep -n script_location /app/backend/app/main.py
