@@ -64,3 +64,12 @@ EOS
 RUN chmod +x /app/start.sh && mkdir -p /tmp/audio && chown -R 1000:1000 /app /tmp/audio
 USER 1000
 EXPOSE 7860
+USER root
+RUN useradd -m -u 1000 appuser
+USER 1000
+CMD ["/app/start.sh"]
+
+
+
+
+
