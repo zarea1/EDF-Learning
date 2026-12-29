@@ -67,3 +67,6 @@ USER 1000
 USER root
 RUN useradd -m -u 1000 appuser || true
 USER 1000
+USER root
+RUN sed -i 's|cd /tmp && PYTHONPATH=/app/backend alembic -c /app/backend/alembic.ini upgrade head|cd /app/backend \&\& PYTHONPATH=/app/backend alembic upgrade head|' /app/start.sh && grep -n alembic /app/start.sh
+USER 1000
