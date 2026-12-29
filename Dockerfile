@@ -70,3 +70,16 @@ USER 1000
 USER root
 RUN sed -i 's|cd /tmp && PYTHONPATH=/app/backend alembic -c /app/backend/alembic.ini upgrade head|cd /app/backend \&\& PYTHONPATH=/app/backend alembic upgrade head|' /app/start.sh && grep -n alembic /app/start.sh
 USER 1000
+USER root
+RUN grep -n script_location /app/backend/alembic.ini; find /app/backend -maxdepth 3 -type d | sort
+RUN mkdir -p /app/bin && cat > /app/bin/alembic <<'EOF'
+#!/bin/sh
+SCRIPT_DIR=$(find /app/backend -maxdepth 3 -type d -name versions | head -n 1)
+SCRIPT_DIR=$(dirname "$SCRIPT_DIR")
+echo "Alembic script dir: $SCRIPT_DIR"
+sed "s|^script_location.*|script_location = $SCRIPT_DIR|" /app/backend/alembic.ini > /tmp/alembic.ini
+exec /usr/local/bin/alembic -c /tmp/alembic.ini "$@"
+EOF
+RUN chmod +x /app/bin/alembic && chown -R 1000:1000 /app/bin
+ENV PATH=/app/bin:$PATH
+USER 1000
