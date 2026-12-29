@@ -4,7 +4,7 @@ ARG SOURCE_URL=https://muse.ai/files/1488226891035824/3267036510158636/z42z5i4cj
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 NODE_OPTIONS=--max-old-space-size=768 PORT=7860 HOSTNAME=0.0.0.0 API_HOST=0.0.0.0 API_PORT=8000 UVICORN_WORKERS=1 PATH=/opt/venv/bin:$PATH
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
-RUN curl -fL "$SOURCE_URL" -o /tmp/source.zip && unzip -q /tmp/source.zip -d /tmp/source && cp -a /tmp/source/. /app/ && rm -rf /tmp/source /tmp/source.zip
+RUN curl -fL "$SOURCE_URL" -o /tmp/source.zip && unzip -q /tmp/source.zip -d /tmp/source && SRC="$(dirname "$(find /tmp/source -maxdepth 4 -name start.sh | head -n 1)")" && echo "Source root: $SRC" && ls -la "$SRC" && cp -a "$SRC"/. /app/ && rm -rf /tmp/source /tmp/source.zip && ls -la /app /app/apps/web
 WORKDIR /app/apps/web
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi && npm run build && mkdir -p /app/apps/web-standalone/.next && cp -a /app/apps/web/.next/standalone/. /app/apps/web-standalone/ && cp -a /app/apps/web/public /app/apps/web-standalone/public && cp -a /app/apps/web/.next/static /app/apps/web-standalone/.next/static && rm -rf /app/apps/web/node_modules /app/apps/web/.next/cache /root/.npm
 WORKDIR /app
