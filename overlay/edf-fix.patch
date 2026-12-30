@@ -1,0 +1,931 @@
+diff --git a/backend/app/routers/chat.py b/backend/app/routers/chat.py
+index 053d4d9..69b7843 100644
+--- a/backend/app/routers/chat.py
++++ b/backend/app/routers/chat.py
+@@ -38,6 +38,7 @@ from app.services.llm_adapter import (
+     LLMUnavailableError,
+     llm_adapter,
+ )
++from app.services.offline_content import offline_tutor_stream
+ from app.services.memory_service import (
+     build_memory_context,
+     build_save_user_memory_tool,
+@@ -410,13 +411,17 @@ async def chat(
+                         study_plan_id=study_plan_id,
+                     )
+ 
+-            stream = await llm_adapter.chat(
+-                messages,
+-                stream=True,
+-                tools=[build_save_user_memory_tool(native_language_name)],
+-                tool_executor=execute_memory_tool,
+-                fallback_messages=fallback_messages,
+-            )
++            try:
++                stream = await llm_adapter.chat(
++                    messages,
++                    stream=True,
++                    tools=[build_save_user_memory_tool(native_language_name)],
++                    tool_executor=execute_memory_tool,
++                    fallback_messages=fallback_messages,
++                )
++            except LLMError as exc:
++                logger.warning("LLM unusable, answering from course material: %s", exc)
++                stream = offline_tutor_stream(request_data.message, cefr_level, target_language)
+             async for chunk in stream:
+                 if isinstance(chunk, LLMToolResultEvent):
+                     if chunk.result.content.get("saved") is True and not memory_updated_sent:
+diff --git a/backend/app/routers/study_plan.py b/backend/app/routers/study_plan.py
+index 38249b7..db4b3d9 100644
+--- a/backend/app/routers/study_plan.py
++++ b/backend/app/routers/study_plan.py
+@@ -19,6 +19,7 @@ from app.models.user_language import UserLanguage
+ from app.schemas.auth import get_available_languages
+ from app.schemas.study_plan import (
+     GenerateStudyPlanRequest,
++    OpenLessonRequest,
+     PendingLessonResponse,
+     PlanLessonResponse,
+     StudyPlanResponse,
+@@ -297,16 +298,6 @@ async def get_today_lessons(
+         lesson_id: int | None = _existing[0] if _existing else None
+         lesson_completed: bool = _existing[1] if _existing else False
+ 
+-        # Resolve curriculum context for lesson generation
+-        grammar_points: list[str] = []
+-        vocabulary_set_ids: list[str] = []
+-        if d_unit_id:
+-            for cu in get_curriculum_units(cefr_level, target_language):
+-                if cu.id == d_unit_id:
+-                    grammar_points = cu.grammar_points
+-                    vocabulary_set_ids = cu.vocabulary_set_ids
+-                    break
+-
+         # Auto-generate the lesson if it doesn't exist yet. The reserved final
+         # slot is the real assessment: it never generates a substitute lesson.
+         if lesson_id is None and d_unit_id not in COMPLETION_UNIT_IDS:
+@@ -315,71 +306,20 @@ async def get_today_lessons(
+                 for sibling in lessons_by_unit.get(d_unit_id, [])
+                 if sibling["title"] != d_title
+             ]
+-            try:
+-                content = await generate_lesson(
+-                    cefr_level=cefr_level,
+-                    lesson_type=d_type,
+-                    topic=d_title,
+-                    week=current_week,
+-                    day=current_day,
+-                    unit_id=d_unit_id,
+-                    grammar_points=grammar_points,
+-                    vocabulary_set_ids=vocabulary_set_ids,
+-                    target_language=target_language,
+-                    native_language=native_language,
+-                    previous_lessons=previous_lessons,
+-                )
+-                content_dict = content.model_dump() if hasattr(content, "model_dump") else content
+-
+-                exercises_data = content_dict.get("exercises") or []
+-                if not exercises_data:
+-                    raise ValueError("Lesson generated with no exercises")
+-                for item in exercises_data:
+-                    stamp_question_translation(item, native_language)
+-
+-                lesson = Lesson(
+-                    study_plan_id=plan_id,
+-                    title=d_title,
+-                    lesson_type=d_type,
+-                    cefr_level=cefr_level,
+-                    week_number=current_week,
+-                    day_number=current_day,
+-                    unit_id=d_unit_id,
+-                    content=content_dict,
+-                )
+-                db.add(lesson)
+-                await db.flush()
+-
+-                for ex in exercises_data:
+-                    exercise = Exercise(
+-                        lesson_id=lesson.id,
+-                        exercise_type=ex.get("type", "multiple_choice"),
+-                        question=ex.get("question", ""),
+-                        options=ex.get("options"),
+-                        correct_answer=ex.get("correct", ""),
+-                        explanation=ex.get("explanation"),
+-                    )
+-                    db.add(exercise)
+-
+-                await db.commit()
+-                await db.refresh(lesson)
+-            except IntegrityError:
+-                await db.rollback()
+-                dup = await db.execute(
+-                    select(Lesson).where(
+-                        Lesson.study_plan_id == plan_id,
+-                        Lesson.week_number == current_week,
+-                        Lesson.day_number == current_day,
+-                        Lesson.title == d_title,
+-                    )
+-                )
+-                lesson = dup.scalar_one_or_none()
+-                if lesson is None:
+-                    logger.exception("Failed to persist lesson for plan %s", plan_id)
+-                    continue
+-            except Exception:
+-                await db.rollback()
+-                logger.exception("Failed to generate or persist lesson for plan %s", plan_id)
++            lesson = await _create_lesson(
++                db,
++                plan_id=plan_id,
++                cefr_level=cefr_level,
++                target_language=target_language,
++                native_language=native_language,
++                week=current_week,
++                day=current_day,
++                title=d_title,
++                lesson_type=d_type,
++                unit_id=d_unit_id,
++                previous_lessons=previous_lessons,
++            )
++            if lesson is None:
+                 continue
+ 
+             lesson_id = lesson.id
+@@ -425,6 +365,164 @@ async def get_today_lessons(
+     )
+ 
+ 
++async def _create_lesson(
++    db: AsyncSession,
++    *,
++    plan_id: int,
++    cefr_level: str,
++    target_language: str,
++    native_language: str | None,
++    week: int,
++    day: int,
++    title: str,
++    lesson_type: str,
++    unit_id: str,
++    previous_lessons: list[dict],
++) -> Lesson | None:
++    """Generate and persist the lesson for one plan slot; None if that failed."""
++    grammar_points: list[str] = []
++    vocabulary_set_ids: list[str] = []
++    if unit_id:
++        for cu in get_curriculum_units(cefr_level, target_language):
++            if cu.id == unit_id:
++                grammar_points = cu.grammar_points
++                vocabulary_set_ids = cu.vocabulary_set_ids
++                break
++
++    try:
++        content = await generate_lesson(
++            cefr_level=cefr_level,
++            lesson_type=lesson_type,
++            topic=title,
++            week=week,
++            day=day,
++            unit_id=unit_id,
++            grammar_points=grammar_points,
++            vocabulary_set_ids=vocabulary_set_ids,
++            target_language=target_language,
++            native_language=native_language,
++            previous_lessons=previous_lessons,
++        )
++        content_dict = content.model_dump() if hasattr(content, "model_dump") else content
++
++        exercises_data = content_dict.get("exercises") or []
++        if not exercises_data:
++            raise ValueError("Lesson generated with no exercises")
++        for item in exercises_data:
++            stamp_question_translation(item, native_language)
++
++        lesson = Lesson(
++            study_plan_id=plan_id,
++            title=title,
++            lesson_type=lesson_type,
++            cefr_level=cefr_level,
++            week_number=week,
++            day_number=day,
++            unit_id=unit_id,
++            content=content_dict,
++        )
++        db.add(lesson)
++        await db.flush()
++
++        for ex in exercises_data:
++            db.add(
++                Exercise(
++                    lesson_id=lesson.id,
++                    exercise_type=ex.get("type", "multiple_choice"),
++                    question=ex.get("question", ""),
++                    options=ex.get("options"),
++                    correct_answer=ex.get("correct", ""),
++                    explanation=ex.get("explanation"),
++                )
++            )
++
++        await db.commit()
++        await db.refresh(lesson)
++    except IntegrityError:
++        await db.rollback()
++        lesson = await _find_lesson(db, plan_id, week, day, title)
++        if lesson is None:
++            logger.exception("Failed to persist lesson for plan %s", plan_id)
++    except Exception:
++        await db.rollback()
++        logger.exception("Failed to generate or persist lesson for plan %s", plan_id)
++        return None
++    return lesson
++
++
++async def _find_lesson(
++    db: AsyncSession, plan_id: int, week: int, day: int, title: str
++) -> Lesson | None:
++    result = await db.execute(
++        select(Lesson).where(
++            Lesson.study_plan_id == plan_id,
++            Lesson.week_number == week,
++            Lesson.day_number == day,
++            Lesson.title == title,
++        )
++    )
++    return result.scalars().first()
++
++
++@router.post("/lessons/open")
++@limiter.limit("30/minute")
++async def open_plan_lesson(
++    request: Request,
++    slot: OpenLessonRequest,
++    current_user: User = Depends(get_current_user),
++    plan: StudyPlan = Depends(get_active_study_plan),
++    db: AsyncSession = Depends(get_db),
++):
++    """Return the lesson id for any slot of the active plan, generating it on first open."""
++    planned = next(
++        (
++            d
++            for w in plan.generated_plan.get("weekly_plan", [])
++            if w["week"] == slot.week
++            for d in w["days"]
++            if d["day"] == slot.day and d["title"] == slot.title
++        ),
++        None,
++    )
++    if planned is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Lesson is not part of the active plan")
++    unit_id = planned.get("unit_id", "")
++    if unit_id in COMPLETION_UNIT_IDS:
++        raise HTTPException(status.HTTP_409_CONFLICT, "Take the level test from My Plan")
++
++    plan_id, cefr_level, target_language = plan.id, plan.cefr_level, plan.target_language
++    native_language = current_user.native_language
++    lesson = await _find_lesson(db, plan_id, slot.week, slot.day, slot.title)
++    if lesson is None:
++        siblings = await db.execute(
++            select(Lesson)
++            .where(Lesson.study_plan_id == plan_id, Lesson.unit_id == unit_id)
++            .order_by(Lesson.week_number, Lesson.day_number, Lesson.id)
++        )
++        lesson = await _create_lesson(
++            db,
++            plan_id=plan_id,
++            cefr_level=cefr_level,
++            target_language=target_language,
++            native_language=native_language,
++            week=slot.week,
++            day=slot.day,
++            title=slot.title,
++            lesson_type=planned["lesson_type"],
++            unit_id=unit_id,
++            previous_lessons=[
++                {"title": x.title, "lesson_type": x.lesson_type, "content": x.content}
++                for x in siblings.scalars()
++                if unit_id
++            ],
++        )
++    if lesson is None:
++        raise HTTPException(
++            status.HTTP_500_INTERNAL_SERVER_ERROR, "Could not prepare this lesson"
++        )
++    return {"id": lesson.id}
++
++
+ @router.post("/skip-day")
+ @limiter.limit("60/minute")
+ async def skip_today(
+diff --git a/backend/app/schemas/study_plan.py b/backend/app/schemas/study_plan.py
+index 9af4c04..64b60c9 100644
+--- a/backend/app/schemas/study_plan.py
++++ b/backend/app/schemas/study_plan.py
+@@ -140,3 +140,9 @@ class PlanLessonResponse(BaseModel):
+     is_completed: bool
+ 
+     model_config = {"from_attributes": True}
++
++
++class OpenLessonRequest(BaseModel):
++    week: int
++    day: int
++    title: str
+diff --git a/backend/app/services/lesson_generator.py b/backend/app/services/lesson_generator.py
+index 7ce317e..a410f77 100644
+--- a/backend/app/services/lesson_generator.py
++++ b/backend/app/services/lesson_generator.py
+@@ -3,6 +3,7 @@ import re
+ from random import shuffle
+ from typing import Any
+ 
++from app.core.app_logger import get_logger
+ from app.data.curriculum import get_curriculum
+ from app.schemas.lessons import (
+     ExerciseContent,
+@@ -13,7 +14,8 @@ from app.schemas.lessons import (
+     PronunciationEvaluation,
+ )
+ from app.services.language_helpers import get_language_name, get_native_language_name
+-from app.services.llm_adapter import llm_adapter
++from app.services.llm_adapter import LLMError, llm_adapter
++from app.services.offline_content import build_offline_lesson
+ from app.services.prompts import lesson as lesson_prompts
+ from app.services.prompts.common import get_language_prompt_overlay
+ from app.services.prompts.lesson import (
+@@ -30,6 +32,8 @@ FREE_WRITE_EVAL_PROMPT = lesson_prompts.FREE_WRITE_EVAL_PROMPT
+ PRONUNCIATION_EVAL_PROMPT = lesson_prompts.PRONUNCIATION_EVAL_PROMPT
+ 
+ 
++logger = get_logger(__name__)
++
+ PREVIOUS_LESSONS_LIMIT = 6
+ PREVIOUS_LESSON_SENTENCES = 3
+ PREVIOUS_LESSON_WORDS = 6
+@@ -169,6 +173,50 @@ async def generate_lesson(
+     target_language: str = "en-GB",
+     native_language: str | None = None,
+     previous_lessons: list[dict[str, Any]] | None = None,
++) -> LessonContent:
++    """Generate with the configured LLM, or from the curriculum when it is unusable."""
++    try:
++        return await _generate_llm_lesson(
++            cefr_level,
++            lesson_type,
++            topic,
++            week,
++            day,
++            unit_id,
++            grammar_points,
++            vocabulary_set_ids,
++            target_language,
++            native_language,
++            previous_lessons,
++        )
++    except (LLMError, ValueError) as exc:
++        logger.warning("LLM lesson generation failed, using built-in lesson: %s", exc)
++        lesson = build_offline_lesson(
++            cefr_level=cefr_level,
++            lesson_type=lesson_type,
++            topic=topic,
++            week=week,
++            day=day,
++            unit_id=unit_id,
++            target_language=target_language,
++        )
++        for exercise in lesson.exercises:
++            _shuffle_answer_options(exercise)
++        return lesson
++
++
++async def _generate_llm_lesson(
++    cefr_level: str,
++    lesson_type: str,
++    topic: str,
++    week: int,
++    day: int,
++    unit_id: str,
++    grammar_points: list[str] | None,
++    vocabulary_set_ids: list[str] | None,
++    target_language: str,
++    native_language: str | None,
++    previous_lessons: list[dict[str, Any]] | None,
+ ) -> LessonContent:
+     gp_str = ", ".join(grammar_points) if grammar_points else "none specified"
+     vs_str = ", ".join(vocabulary_set_ids) if vocabulary_set_ids else "general"
+diff --git a/backend/app/services/llm_adapter.py b/backend/app/services/llm_adapter.py
+index 3496cd2..0862b77 100644
+--- a/backend/app/services/llm_adapter.py
++++ b/backend/app/services/llm_adapter.py
+@@ -7,6 +7,7 @@ from contextlib import aclosing
+ from dataclasses import dataclass
+ from functools import cached_property
+ from typing import Any
++from urllib.parse import urlsplit
+ 
+ import anthropic as _anthropic
+ import httpx2
+@@ -704,11 +705,25 @@ class LLMAdapter:
+             client.api_key = None
+         return client
+ 
++    async def _require_ollama(self) -> None:
++        """Fail in seconds, without retries, when nothing listens at OLLAMA_BASE_URL."""
++        url = urlsplit(self._settings.OLLAMA_BASE_URL)
++        try:
++            async with asyncio.timeout(2):
++                _, writer = await asyncio.open_connection(url.hostname, url.port or 11434)
++            writer.close()
++        except (OSError, TimeoutError) as exc:
++            raise LLMUnavailableError(
++                "ollama is unreachable. Check that the service is running."
++            ) from exc
++
+     async def _call_with_retry(
+         self, fn, *args, tools_requested: bool = False, max_retries: int = MAX_RETRIES, **kwargs
+     ):
+         # Fail before creating a client or retrying a configuration error.
+         _ = self.model
++        if self.provider == "ollama":
++            await self._require_ollama()
+         last_error = None
+         for attempt in range(max_retries + 1):
+             try:
+diff --git a/backend/app/services/offline_content.py b/backend/app/services/offline_content.py
+new file mode 100644
+index 0000000..1bcce47
+--- /dev/null
++++ b/backend/app/services/offline_content.py
+@@ -0,0 +1,238 @@
++"""Built-in lesson and tutor content used when no LLM can be reached.
++
++Everything is assembled from the static curriculum (grammar topics and vocabulary
++sets), so it needs no network, API key or model.
++"""
++
++from __future__ import annotations
++
++import random
++import re
++from collections.abc import AsyncGenerator
++
++from app.data.curriculum import get_curriculum_units
++from app.data.grammar import get_grammar_topic, get_grammar_topics
++from app.data.vocabulary import get_vocabulary_by_level, get_vocabulary_set
++from app.schemas.lessons import ExerciseContent, LessonContent, LessonVocabularyItem
++
++WORDS_PER_LESSON = 6
++_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
++
++
++def _plain(text: str | None) -> str:
++    """The lesson UI shows text literally, so drop the Markdown used by grammar topics."""
++    # Some curriculum entries store line breaks as a literal backslash-n.
++    text = (text or "").replace("\\n", "\n")
++    return re.sub(r"\*\*|__(?!_)|`|(?<!\w)\*|\*(?!\w)", "", text).strip()
++
++
++def _split_tables(text: str) -> tuple[str, list[str]]:
++    """Pull Markdown table rows out of prose, one "a · b · c" line per row."""
++    prose, rows = [], []
++    for line in text.splitlines():
++        if not line.lstrip().startswith("|"):
++            prose.append(line)
++        elif not re.fullmatch(r"[\s|:-]+", line):
++            rows.append(" · ".join(c.strip() for c in line.strip().strip("|").split("|")))
++    return "\n".join(prose).strip(), rows
++
++
++def _blank_out(word: str, example: str) -> str | None:
++    if _CJK.search(word):
++        return example.replace(word, "___", 1) if word in example else None
++    if len(word) < 2:
++        return None
++    gapped, count = re.subn(
++        rf"(?<!\w){re.escape(word)}(?!\w)", "___", example, count=1, flags=re.IGNORECASE
++    )
++    return gapped if count else None
++
++
++def _options(correct: str, others: list[str], rng: random.Random) -> list[str] | None:
++    seen = {correct.casefold()}
++    wrong = []
++    for item in rng.sample(others, len(others)):
++        if item.casefold() not in seen:
++            seen.add(item.casefold())
++            wrong.append(item)
++    if not wrong:
++        return None
++    options = [correct, *wrong[:3]]
++    rng.shuffle(options)
++    return options
++
++
++def build_offline_lesson(
++    *,
++    cefr_level: str,
++    lesson_type: str,
++    topic: str,
++    week: int,
++    day: int,
++    unit_id: str = "",
++    target_language: str = "en-GB",
++) -> LessonContent:
++    units = get_curriculum_units(cefr_level, target_language)
++    unit = next((u for u in units if u.id == unit_id), units[0] if units else None)
++    rng = random.Random(f"{target_language}|{unit_id}|{topic}|{week}|{day}")
++    number = re.search(r"(\d+)\s*$", topic)
++    index = int(number.group(1)) - 1 if number else day - 1
++
++    slugs = list(unit.grammar_points) if unit else []
++    grammar = [t for s in slugs if (t := get_grammar_topic(s, target_language))]
++    focus = grammar[index % len(grammar)] if grammar else None
++
++    sets = [
++        s
++        for set_id in (unit.vocabulary_set_ids if unit else [])
++        if (s := get_vocabulary_set(set_id, target_language))
++    ] or get_vocabulary_by_level(cefr_level, target_language)
++    pool = [w for s in sets for w in s.words]
++    # Single letters (alphabet sets) make poor exercises.
++    pool = [w for w in pool if len(w.word) > 1 or _CJK.search(w.word)] or pool
++    words = []
++    if pool:
++        start = (index * WORDS_PER_LESSON) % len(pool)
++        words = (pool[start:] + pool[:start])[:WORDS_PER_LESSON]
++
++    exercises: list[ExerciseContent] = []
++    vocabulary_first = lesson_type == "vocabulary"
++
++    for word in words[: 4 if vocabulary_first else 2]:
++        options = _options(word.word, [w.word for w in pool], rng)
++        definition = re.sub(
++            re.escape(word.word), "…", word.definition, flags=re.IGNORECASE
++        )
++        if options:
++            exercises.append(
++                ExerciseContent(
++                    type="multiple_choice",
++                    question=f"Which word matches this meaning? “{definition}”",
++                    options=options,
++                    correct=word.word,
++                    explanation=f"{word.word}: {word.definition} Example: {word.example}",
++                )
++            )
++
++    if focus and not vocabulary_first:
++        mistakes = list(focus.common_mistakes)
++        wrong_pool = [m.wrong for m in mistakes]
++        for mistake in mistakes[:3]:
++            others = [mistake.wrong, *rng.sample(wrong_pool, min(2, len(wrong_pool)))]
++            options = _options(mistake.correct, others, rng)
++            if options:
++                exercises.append(
++                    ExerciseContent(
++                        type="multiple_choice",
++                        question=f"{focus.title}: which sentence is correct?",
++                        options=options,
++                        correct=mistake.correct,
++                        explanation=_plain(mistake.note),
++                    )
++                )
++
++    gaps = 0
++    for word in reversed(words):
++        gapped = _blank_out(word.word, word.example)
++        if gapped and gaps < 3:
++            gaps += 1
++            exercises.append(
++                ExerciseContent(
++                    type="fill_blank",
++                    question=f"{gapped}  (meaning: {_blank_out(word.word, word.definition) or word.definition})",
++                    correct=word.word,
++                    explanation=word.example,
++                )
++            )
++
++    if lesson_type == "writing" or len(exercises) < 2:
++        use = ", ".join(w.word for w in words[:3]) or topic
++        exercises.append(
++            ExerciseContent(
++                type="free_write",
++                question=f"Write 3–4 short sentences using: {use}.",
++                options=["grammar", "spelling", "coherence"],
++                correct="Any accurate sentences that use the words.",
++            )
++        )
++
++    key_points: list[str] = []
++    examples = [{"sentence": w.example, "note": f"{w.word}: {w.definition}"} for w in words[:3]]
++    if focus:
++        text, table_rows = _split_tables(_plain(focus.explanation))
++        if focus.structure:
++            key_points.append(_plain(focus.structure))
++        key_points += [_plain(rule) for rule in focus.rules]
++        key_points += table_rows
++        examples = [
++            {"sentence": e.text, "note": e.note or ""} for e in focus.examples[:4]
++        ] + examples
++    else:
++        text = f"In this lesson you practise the vocabulary of “{unit.title if unit else topic}”."
++        key_points = list(unit.competency_checklist) if unit else []
++
++    return LessonContent(
++        # Offline lessons have no audio source, so they never declare themselves "listening".
++        lesson_type="reading" if lesson_type == "listening" else lesson_type,
++        title=topic,
++        cefr_level=cefr_level,
++        explanation={"text": text, "key_points": key_points, "examples": examples},
++        exercises=exercises,
++        vocabulary=[
++            LessonVocabularyItem(word=w.word, definition=w.definition, example=w.example)
++            for w in words
++        ],
++        grammar_refs=[focus.slug] if focus else [],
++        unit_id=unit_id or None,
++    )
++
++
++def offline_tutor_reply(message: str, cefr_level: str, target_language: str) -> str:
++    """Answer a chat message from the course material."""
++    lowered = message.casefold()
++    notice = (
++        "Offline tutor mode: no AI model is connected, so I answer from the course "
++        "material only.\n\n"
++    )
++
++    def mentions(term: str) -> bool:
++        term = term.casefold()
++        if len(term) < 3 and not _CJK.search(term):
++            return False
++        if _CJK.search(term):
++            return term in lowered
++        return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", lowered) is not None
++
++    for topic in get_grammar_topics(target_language):
++        if mentions(topic.title) or mentions(topic.slug.replace("-", " ")):
++            lines = [f"{topic.title}: {_plain(topic.summary)}"]
++            if topic.structure:
++                lines.append(f"Pattern: {_plain(topic.structure)}")
++            lines += [f"Example: {e.text}" for e in topic.examples[:3]]
++            return notice + "\n".join(lines)
++
++    level = cefr_level if cefr_level in {"A1", "A2", "B1", "B2", "C1", "C2"} else "A1"
++    words = [w for s in get_vocabulary_by_level(level, target_language) for w in s.words]
++    asked = [w for w in words if mentions(w.word)]
++    # The longest match is the most specific word in the message.
++    if asked:
++        word = max(asked, key=lambda w: len(w.word))
++        return (
++            f"{notice}{word.word}: {word.definition}\nExample: {word.example}\n\n"
++            "Now write your own sentence with this word."
++        )
++    candidates = [w for w in words if len(w.word) > 2] or words
++    if not candidates:
++        return notice + "Open a lesson from My Plan to keep practising."
++    word = random.choice(candidates)
++    return (
++        f"{notice}Let's practise. Write a sentence with “{word.word}” ({word.definition})\n"
++        f"Example: {word.example}\n\nYou can also ask me about a grammar topic or a course word."
++    )
++
++
++async def offline_tutor_stream(
++    message: str, cefr_level: str, target_language: str
++) -> AsyncGenerator[str, None]:
++    for token in re.split(r"(?<=\s)", offline_tutor_reply(message, cefr_level, target_language)):
++        yield token
+diff --git a/frontend/src/app/(app)/dashboard/page.tsx b/frontend/src/app/(app)/dashboard/page.tsx
+index 119ab8e..1da5484 100644
+--- a/frontend/src/app/(app)/dashboard/page.tsx
++++ b/frontend/src/app/(app)/dashboard/page.tsx
+@@ -321,8 +321,6 @@ export default function DashboardPage() {
+         </div>
+ 
+         <DashboardAnnouncement />
+-        {planId !== null && <TodaySituations planId={planId} />}
+-
+         {/* Next step */}
+         <div className="border-fl-border bg-fl-surface mb-8 border p-5">
+           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+@@ -439,6 +437,8 @@ export default function DashboardPage() {
+           )}
+         </div>
+ 
++        {planId !== null && <TodaySituations planId={planId} />}
++
+         <ProgressOverview
+           xp={xp}
+           todayXp={todayXp}
+diff --git a/frontend/src/app/(app)/plan/page.tsx b/frontend/src/app/(app)/plan/page.tsx
+index e4b7d77..39cbb93 100644
+--- a/frontend/src/app/(app)/plan/page.tsx
++++ b/frontend/src/app/(app)/plan/page.tsx
+@@ -200,6 +200,8 @@ function PlanContent({ language }: { language: TargetLanguage }) {
+   const [unitsError, setUnitsError] = useState(false)
+   const [unitsAttempt, setUnitsAttempt] = useState(0)
+   const [planAttempt, setPlanAttempt] = useState(0)
++  const [openingKey, setOpeningKey] = useState<string | null>(null)
++  const [openError, setOpenError] = useState(false)
+ 
+   useEffect(() => {
+     const controller = new AbortController()
+@@ -383,6 +385,35 @@ function PlanContent({ language }: { language: TargetLanguage }) {
+     }
+   }, [plan?.id, plan?.cefr_level, language.code, unitsAttempt])
+ 
++  // Lessons are generated the first time they are opened.
++  async function openLesson(lesson: {
++    id: number | null
++    week: number
++    day: number
++    title: string
++  }) {
++    if (lesson.id != null) {
++      router.push(`/lesson/${lesson.id}`)
++      return
++    }
++    const { week, day, title } = lesson
++    setOpenError(false)
++    setOpeningKey(lessonKey(week, day, title))
++    try {
++      const res = await apiFetch('/api/study-plan/lessons/open', {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ week, day, title }),
++      })
++      if (!res.ok) throw new Error(`Failed to open lesson (${res.status})`)
++      const { id } = (await res.json()) as { id: number }
++      router.push(`/lesson/${id}`)
++    } catch {
++      setOpenError(true)
++      setOpeningKey(null)
++    }
++  }
++
+   if (loading) {
+     return <PageLoading />
+   }
+@@ -549,6 +580,15 @@ function PlanContent({ language }: { language: TargetLanguage }) {
+         </details>
+       )}
+ 
++      {openError && (
++        <p
++          role="alert"
++          className="border-fl-border bg-fl-surface text-fl-fg border px-5 py-3 text-sm"
++        >
++          {tCommon('errorMessage')}
++        </p>
++      )}
++
+       {/* ── Unit list ── */}
+       <div>
+         {unitsLoading ? (
+@@ -590,9 +630,7 @@ function PlanContent({ language }: { language: TargetLanguage }) {
+             const isActive = unit.id === currentUnitId && !isCompleted
+             const activeLesson = unitLessons.find(
+               (lesson) =>
+-                lesson.id != null &&
+-                !lesson.completed &&
+-                dayIndex(lesson) === progressDay
++                !lesson.completed && dayIndex(lesson) === progressDay
+             )
+ 
+             // Reached units and generated lessons stay accessible even after a skipped day.
+@@ -638,8 +676,8 @@ function PlanContent({ language }: { language: TargetLanguage }) {
+                   }}
+                   onClick={() => setActiveDrawer(unit)}
+                   onStartLesson={
+-                    isActive && activeLesson?.id != null
+-                      ? () => router.push(`/lesson/${activeLesson.id}`)
++                    isActive && activeLesson
++                      ? () => void openLesson(activeLesson)
+                       : undefined
+                   }
+                 >
+@@ -658,43 +696,55 @@ function PlanContent({ language }: { language: TargetLanguage }) {
+                           : isCurrent
+                             ? ArrowRight
+                             : Circle
++                        const key = lessonKey(
++                          lesson.week,
++                          lesson.day,
++                          lesson.title
++                        )
+                         return (
+-                          <li
+-                            key={lessonKey(
+-                              lesson.week,
+-                              lesson.day,
+-                              lesson.title
+-                            )}
+-                            className={`flex items-start gap-3 py-2 ${isCurrent ? 'text-fl-fg' : 'text-fl-muted-1'}`}
+-                          >
+-                            <Icon
+-                              aria-hidden="true"
+-                              className={`mt-1 size-4 shrink-0 ${isCurrent ? 'text-fl-accent' : ''}`}
+-                            />
+-                            <div className="min-w-0">
+-                              <span className="sr-only">
+-                                {t(
+-                                  lesson.completed
+-                                    ? 'completed'
+-                                    : isCurrent
+-                                      ? 'currentLesson'
+-                                      : 'lessonPending'
+-                                )}
+-                                {': '}
++                          <li key={key}>
++                            <button
++                              type="button"
++                              onClick={() => void openLesson(lesson)}
++                              disabled={openingKey !== null}
++                              className={`hover:bg-fl-border/40 focus-visible:outline-fl-fg -mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-start gap-3 px-2 py-2 text-left focus-visible:outline-2 disabled:cursor-wait ${isCurrent ? 'text-fl-fg' : 'text-fl-muted-1'}`}
++                            >
++                              <Icon
++                                aria-hidden="true"
++                                className={`mt-1 size-4 shrink-0 ${isCurrent ? 'text-fl-accent' : ''}`}
++                              />
++                              <span className="min-w-0 flex-1">
++                                <span className="sr-only">
++                                  {t(
++                                    lesson.completed
++                                      ? 'completed'
++                                      : isCurrent
++                                        ? 'currentLesson'
++                                        : 'lessonPending'
++                                  )}
++                                  {': '}
++                                </span>
++                                <TargetLanguageText
++                                  languageCode={language.code}
++                                  className="block text-sm break-words"
++                                >
++                                  {lesson.title}
++                                </TargetLanguageText>
++                                <span className="text-fl-muted-1 mt-1 block text-xs">
++                                  {t('weekDay', {
++                                    week: lesson.week,
++                                    day: lesson.day,
++                                  })}
++                                </span>
+                               </span>
+-                              <TargetLanguageText
+-                                languageCode={language.code}
+-                                className="block text-sm break-words"
+-                              >
+-                                {lesson.title}
+-                              </TargetLanguageText>
+-                              <span className="text-fl-muted-1 mt-1 block text-xs">
+-                                {t('weekDay', {
+-                                  week: lesson.week,
+-                                  day: lesson.day,
+-                                })}
++                              <span className="text-fl-accent self-center text-xs font-medium">
++                                {openingKey === key
++                                  ? '…'
++                                  : lesson.completed
++                                    ? t('reviewLesson')
++                                    : `${tCommon('start')} →`}
+                               </span>
+-                            </div>
++                            </button>
+                           </li>
+                         )
+                       })}
+@@ -772,9 +822,9 @@ function PlanContent({ language }: { language: TargetLanguage }) {
+             completed: l.completed ?? false,
+           }))}
+           onClose={() => setActiveDrawer(null)}
+-          onStartLesson={(lessonId) => {
++          onStartLesson={(lesson) => {
+             setActiveDrawer(null)
+-            router.push(`/lesson/${lessonId}`)
++            void openLesson(lesson)
+           }}
+         />
+       )}
+diff --git a/frontend/src/components/plan/UnitDrawer.tsx b/frontend/src/components/plan/UnitDrawer.tsx
+index e6326f5..993df9e 100644
+--- a/frontend/src/components/plan/UnitDrawer.tsx
++++ b/frontend/src/components/plan/UnitDrawer.tsx
+@@ -26,7 +26,7 @@ interface Props {
+   unit: CurriculumUnit
+   lessons: Lesson[]
+   onClose: () => void
+-  onStartLesson: (lessonId: number) => void
++  onStartLesson: (lesson: Lesson) => void
+   languageCode?: string
+ }
+ 
+@@ -183,9 +183,9 @@ export default function UnitDrawer({
+                             })}
+                           </p>
+                         </div>
+-                        {lesson.id != null && lesson.action && (
++                        {lesson.lesson_type !== 'level_test' && (
+                           <button
+-                            onClick={() => onStartLesson(lesson.id!)}
++                            onClick={() => onStartLesson(lesson)}
+                             className={`w-full shrink-0 sm:w-auto ${isCurrent ? 'fl-btn-primary' : 'fl-btn-secondary'}`}
+                           >
+                             {lesson.action === 'review'
