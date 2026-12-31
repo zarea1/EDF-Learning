@@ -10,6 +10,10 @@ RUN apk add --no-cache curl unzip git \
 # Fixes kept in this repository, applied on top of the downloaded source.
 COPY overlay/edf-fix.patch /tmp/edf-fix.patch
 RUN cd /src/app && git apply --verbose /tmp/edf-fix.patch
+COPY overlay/edf-hardening.patch /tmp/edf-hardening.patch
+RUN cd /src/app && git apply --verbose /tmp/edf-hardening.patch
+COPY overlay/edf-theme.css /tmp/edf-theme.css
+RUN cat /tmp/edf-theme.css >> /src/app/frontend/src/app/globals.css
 
 
 FROM node:22-bookworm-slim AS frontend

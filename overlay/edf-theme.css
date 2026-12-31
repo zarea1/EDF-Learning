@@ -1,0 +1,14 @@
+/* EDF Learning — unified content presentation (Ahmed's last theme code):
+   EDF colours, Alexandria, 16-18px radii, pill buttons, centred content. */
+@import url('https://fonts.googleapis.com/css2?family=Alexandria:wght@400;500;600;700;800&display=swap');
+:root{--fl-accent:#75b7c5;--radius:18px}
+html,body{overflow-x:clip;max-width:100%}
+body{font-family:'Alexandria',system-ui,sans-serif;line-height:1.65}
+main{width:100%;max-width:1180px;margin-inline:auto}
+main :is(section,article){border-radius:18px}
+main :is([class*="card"],[class*="Card"],[class*="panel"],[class*="Panel"]){border-radius:18px!important}
+button,[role="button"],input[type="submit"]{border-radius:999px!important;min-height:44px}
+input,select,textarea{border-radius:16px!important;min-height:44px;font-family:inherit}
+h1,h2,h3{letter-spacing:-.02em;line-height:1.25}
+img,video,table{max-width:100%}
+@media(max-width:640px){main{padding-inline:12px}h1{font-size:1.65rem}}
